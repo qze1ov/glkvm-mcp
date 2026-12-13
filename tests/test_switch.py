@@ -67,9 +67,12 @@ class SwitchTest(unittest.IsolatedAsyncioTestCase):
         self.queue({"ok": True})
         self.queue(state(1, False))
         self.queue(state(1, True))
+        self.queue({"ok": True, "result": {"streamer": {"hdmi": {"signal": True}}}})
         result = await self.mod.kvm_switch_port(1)
         self.assertEqual(result["active_port"], 1)
         self.assertTrue(result["synced"])
+        self.assertTrue(result["video_signal"])
+        self.assertEqual(self.requests[-1].url.path, "/api/streamer")
         post = self.requests[1]
         self.assertEqual(post.method, "POST")
         self.assertEqual(post.url.path, "/api/switch/set_active")

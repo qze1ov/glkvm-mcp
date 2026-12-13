@@ -117,6 +117,16 @@ Release held keys first. After switching, inspect the returned state and take a
 screenshot before sending keyboard or mouse input. A connected video link does
 not guarantee a usable signal; a snapshot can still return HTTP 503.
 If confirmation times out, inspect status before retrying or sending input.
+
+When the selected input has a video link, `kvm_switch_port` also waits up to 5 s
+for the streamer to report an HDMI signal and returns it as `video_signal`
+(`true`, `false`, or `null` when the device does not report it). On Comet X the
+switch is confirmed at once, but snapshots show a "NO VIDEO" placeholder for
+about 2 s until the signal is up.
+
+Port names set in the Comet X web UI are stored outside the PiKVM switch API
+(`/api/system/get_config` → `config.port_names`). `kvm_switch_status` fills empty
+`name` fields from there when the endpoint exists.
 `timeout_s` bounds the confirmation polling window (default 10, range 0.1–30);
 individual HTTP requests also have their own timeout.
 
@@ -151,6 +161,12 @@ finally:
 |------|-------------|
 | `kvm_screenshot(preview?, max_width?, quality?)` | Capture JPEG frame as MCP image content |
 | `kvm_screenshot_to_file(path, preview?, ...)` | Capture and save to disk |
+
+The control WebSocket subscribes to the video stream (`/api/ws?stream=true`):
+kvmd runs the streamer only while a client subscribes, and Comet X answers every
+snapshot with HTTP 503 otherwise. While the streamer starts (about 1 s) snapshot
+requests are retried on 503 for up to 5 s. Comet Q keeps its immediate live-frame
+fallback instead.
 
 ### Comet Q (GL-RMQ1)
 

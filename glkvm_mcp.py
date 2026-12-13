@@ -59,6 +59,9 @@ STALE_S = 0.250                # release a held key if not refreshed in 250 ms
 WATCHDOG_PERIOD_S = 0.040
 WS_PING_PERIOD_S = 1.0
 HTTP_TIMEOUT_S = 10.0
+SNAPSHOT_WARMUP_S = 5.0         # Comet X answers 503 for ~1 s while its streamer starts
+SNAPSHOT_RETRY_S = 0.25
+VIDEO_SIGNAL_WAIT_S = 5.0       # Comet X serves a "NO VIDEO" placeholder for ~2 s after a port switch
 
 LOG = logging.getLogger("glkvm_mcp")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -167,6 +170,7 @@ class Connection:
     watchdog: Optional[asyncio.Task] = None
     pinger: Optional[asyncio.Task] = None
     live_snapshot_fallback: bool = False
+    port_names: Optional[list[str]] = None  # GL web UI names, fetched once (Comet X)
 
 
 _conn: Optional[Connection] = None
@@ -193,7 +197,39 @@ async def _switch_state(conn: Connection) -> dict:
     state = data.get("result")
     if not data.get("ok") or not isinstance(state, dict):
         raise RuntimeError("Device returned an unsuccessful switch-state response.")
+    ports = state.get("model", {}).get("ports", [])
+    if isinstance(ports, list) and any(isinstance(p, dict) and not p.get("name") for p in ports):
+        names = await _gl_port_names(conn)
+        for index, port in enumerate(ports):
+            if isinstance(port, dict) and not port.get("name") and index < len(names):
+                port["name"] = names[index]
     return state
+
+
+async def _gl_port_names(conn: Connection) -> list[str]:
+    """Port names set in the GL.iNet web UI.
+
+    Comet X keeps them in /api/system/get_config (config.port_names); /api/switch
+    leaves model.ports[].name empty. Other kvmd builds lack the endpoint, so any
+    failure means "no names". Fetched once per connection.
+    """
+    cached = getattr(conn, "port_names", None)
+    if cached is not None:
+        return cached
+    names: list[str] = []
+    try:
+        response = await conn.http.get(f"{conn.base_url}/api/system/get_config")
+        if response.is_success:
+            raw = ((response.json().get("result") or {}).get("config") or {}).get("port_names") or []
+            if isinstance(raw, list):
+                names = [n if isinstance(n, str) else "" for n in raw]
+    except (httpx.HTTPError, ValueError, AttributeError):
+        names = []
+    try:
+        conn.port_names = names
+    except AttributeError:
+        pass
+    return names
 
 
 def _switch_summary(state: dict) -> dict:
@@ -266,6 +302,8 @@ async def kvm_switch_port(port: int, timeout_s: float = 10.0) -> dict[str, Any]:
             state = await _switch_state(conn)
             summary = _switch_summary(state)
             if summary["active_port"] == port and summary["synced"]:
+                if summary["ports"][port].get("video_link"):
+                    summary["video_signal"] = await _wait_video_signal(conn)
                 return summary
             if time.monotonic() >= deadline:
                 raise RuntimeError(
@@ -273,6 +311,29 @@ async def kvm_switch_port(port: int, timeout_s: float = 10.0) -> dict[str, Any]:
                     "Inspect kvm_switch_status() before sending input."
                 )
             await asyncio.sleep(0.25)
+
+
+async def _wait_video_signal(conn: Connection) -> Optional[bool]:
+    """Wait until the streamer reports an HDMI signal on the newly selected input.
+
+    "synced" only means the switch is done. Comet X keeps serving a "NO VIDEO"
+    placeholder (or a non-JPEG buffer) for ~2 s until streamer.hdmi.signal turns
+    true, so a screenshot taken right after switching shows the wrong picture.
+    Returns True/False, or None when the device does not report the field.
+    """
+    deadline = time.monotonic() + VIDEO_SIGNAL_WAIT_S
+    while True:
+        try:
+            response = await conn.http.get(f"{conn.base_url}/api/streamer")
+            streamer = ((response.json().get("result") or {}).get("streamer") or {}) if response.is_success else {}
+        except (httpx.HTTPError, ValueError, AttributeError):
+            return None
+        signal = (streamer.get("hdmi") or {}).get("signal") if isinstance(streamer, dict) else None
+        if not isinstance(signal, bool):
+            return None
+        if signal or time.monotonic() >= deadline:
+            return signal
+        await asyncio.sleep(SNAPSHOT_RETRY_S)
 
 
 # ---------------------------------------------------------------------------
@@ -459,7 +520,9 @@ async def kvm_connect(profile: str | None = None) -> ConnectResult:
     # Open the control WebSocket. Pass the token as a query param so we don't
     # have to fight the websockets lib's cookie handling.
     ws_scheme = "wss" if parsed.scheme == "https" else "ws"
-    ws_url = f"{ws_scheme}://{parsed.netloc}/api/ws?auth_token={token}&stream=false"
+    # stream=true: kvmd only runs the video streamer while a client subscribes to it.
+    # With stream=false, Comet X (GL-RM4PE) answers every /api/streamer/snapshot with 503.
+    ws_url = f"{ws_scheme}://{parsed.netloc}/api/ws?auth_token={token}&stream=true"
     import ssl as _ssl
     sslctx = _ssl.create_default_context()
     sslctx.check_hostname = False
@@ -832,13 +895,28 @@ async def _capture_live_jpeg(conn: Connection, max_width: int | None, quality: i
         return buffer.getvalue()
 
 
+async def _snapshot_get(conn: Connection, url: str, params: dict[str, str]) -> httpx.Response:
+    """GET a snapshot, waiting out 503 while the streamer starts.
+
+    Comet Q keeps the immediate 503 so its live-frame fallback is not delayed.
+    """
+    response = await conn.http.get(url, params=params)
+    if conn.live_snapshot_fallback:
+        return response
+    deadline = time.monotonic() + SNAPSHOT_WARMUP_S
+    while response.status_code == 503 and time.monotonic() < deadline:
+        await asyncio.sleep(SNAPSHOT_RETRY_S)
+        response = await conn.http.get(url, params=params)
+    return response
+
+
 async def _get_snapshot(conn: Connection, preview: bool, max_width: int, quality: int) -> httpx.Response:
     quality = max(1, min(100, int(quality)))
     max_width = max(1, int(max_width))
     params = {"allow_offline": "true"}
     url = f"{conn.base_url}/api/streamer/snapshot"
     if preview:
-        response = await conn.http.get(url, params={
+        response = await _snapshot_get(conn, url, {
             **params,
             "preview": "true",
             "preview_max_width": str(max_width),
@@ -849,7 +927,7 @@ async def _get_snapshot(conn: Connection, preview: bool, max_width: int, quality
             _check_snapshot_status(response)
             if _is_jpeg(response.content):
                 return response
-    response = await conn.http.get(url, params=params)
+    response = await _snapshot_get(conn, url, params)
     if response.status_code not in (500, 503) or not conn.live_snapshot_fallback:
         _check_snapshot_status(response)
     if response.is_success and _is_jpeg(response.content):
