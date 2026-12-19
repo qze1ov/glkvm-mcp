@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import io
 import unittest
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -48,19 +47,21 @@ class StreamSubscriptionTest(unittest.IsolatedAsyncioTestCase):
         transport = httpx.MockTransport(handle)
         real_client = httpx.AsyncClient
         connect = AsyncMock(return_value=_FakeWs())
-        creds = ("https://kvm.example.test", "admin", "pw")
-        with patch.object(mod, "_load_credentials", return_value=creds), \
-                patch.object(mod.httpx, "AsyncClient", lambda **kw: real_client(transport=transport)), \
-                patch.object(mod.websockets, "connect", connect):
-            await mod.kvm_connect()
-            try:
-                call = connect.await_args
-                assert call is not None
-                url = call.args[0]
-                self.assertIn("stream=true", url)
-                self.assertNotIn("stream=false", url)
-            finally:
-                await mod.kvm_disconnect()
+        for host, profile, stream in [
+            ("kvm", "cometx", "true"), ("cometx", None, "true"),
+            ("kvm", "comet-q", "false"), ("kvm", None, "false"),
+        ]:
+            creds = (f"https://{host}.example.test", "admin", "pw", profile)
+            with self.subTest(host=host, profile=profile), \
+                    patch.object(mod, "_load_credentials", return_value=creds), \
+                    patch.object(mod.httpx, "AsyncClient", lambda **kw: real_client(transport=transport)), \
+                    patch.object(mod.websockets, "connect", connect):
+                await mod.kvm_connect()
+                try:
+                    self.assertIn(f"stream={stream}", connect.await_args.args[0])
+                    self.assertEqual(mod._conn.live_snapshot_fallback, profile == "comet-q")
+                finally:
+                    await mod.kvm_disconnect()
 
 
 class SnapshotWarmupTest(unittest.IsolatedAsyncioTestCase):
@@ -80,7 +81,7 @@ class SnapshotWarmupTest(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(status, content=b"")
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(get)) as client:
-            conn = self.mod.Connection("https://kvm.example.test", client, None, live_snapshot_fallback=comet_q)
+            conn = self.mod.Connection("https://kvm.example.test", client, None, live_snapshot_fallback=comet_q, cometx=not comet_q)
             with patch.object(self.mod, "_conn", conn):
                 result = await self.mod.kvm_screenshot()
         return result, calls
@@ -89,6 +90,11 @@ class SnapshotWarmupTest(unittest.IsolatedAsyncioTestCase):
         result, calls = await self._screenshot([503, 503, 503, 200])
         self.assertEqual(result.data, self.jpeg)
         self.assertEqual(calls, [503, 503, 503, 200])
+
+    async def test_full_snapshot_retries_after_preview_error(self):
+        result, calls = await self._screenshot([500, 503, 200])
+        self.assertEqual(result.data, self.jpeg)
+        self.assertEqual(calls, [500, 503, 200])
 
     async def test_gives_up_after_warmup_window(self):
         self.mod.SNAPSHOT_WARMUP_S = 0
@@ -159,10 +165,11 @@ class VideoSignalAfterSwitchTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.paths.count("/api/streamer"), 3)
 
     async def test_reports_missing_signal_after_wait(self):
-        self.mod.VIDEO_SIGNAL_WAIT_S = 0
+        self.mod.VIDEO_SIGNAL_WAIT_S = 0.05
+        self.mod.SNAPSHOT_RETRY_S = 1
         self.signals = [False]
         result = await self.mod.kvm_switch_port(0)
-        self.assertFalse(result["video_signal"])
+        self.assertIs(result["video_signal"], False)
 
     async def test_device_without_field_does_not_block(self):
         self.signals = [None]
@@ -216,12 +223,14 @@ class GlPortNamesTest(unittest.IsolatedAsyncioTestCase):
         result = await self.mod.kvm_switch_status()
         self.assertEqual([p["name"] for p in result["ports"]], ["", "", "", ""])
 
-    async def test_plain_namespace_connection_still_works(self):
-        # Existing callers/tests build _conn as a SimpleNamespace without port_names.
-        self.switch = _switch_state(["", "", "", ""])
-        self.mod._conn = SimpleNamespace(base_url="https://kvm.example.test", http=self.http)
-        result = await self.mod.kvm_switch_status()
-        self.assertEqual(result["ports"][0]["name"], "pc01")
+    async def test_mixed_names_preserve_indexes_and_refresh_on_reconnect(self):
+        self.switch = _switch_state(["A", "", "", "D"])
+        first = await self.mod.kvm_switch_status()
+        self.assertEqual([p["name"] for p in first["ports"]], ["A", "pc02", "ms01", "D"])
+        self.mod._conn = self.mod.Connection("https://kvm.example.test", self.http, None)
+        self.config_response = httpx.Response(200, json={"result": {"config": {"port_names": [None, 42, "C"]}}})
+        second = await self.mod.kvm_switch_status()
+        self.assertEqual([p["name"] for p in second["ports"]], ["A", "", "C", "D"])
 
 
 if __name__ == "__main__":

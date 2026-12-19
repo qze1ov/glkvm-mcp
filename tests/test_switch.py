@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -39,10 +37,7 @@ class SwitchTest(unittest.IsolatedAsyncioTestCase):
             return self.responses.pop(0)
 
         self.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
-        self.mod._conn = SimpleNamespace(
-            base_url="https://kvm.example.test", http=self.http,
-            held={}, send_lock=asyncio.Lock(),
-        )
+        self.mod._conn = self.mod.Connection("https://kvm.example.test", self.http, None)
 
     async def asyncTearDown(self):
         await self.http.aclose()
